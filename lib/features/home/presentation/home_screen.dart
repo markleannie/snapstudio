@@ -310,6 +310,7 @@ class _StripIllustration extends StatelessWidget {
       angle: .07,
       child: Container(
         width: 68,
+        height: 126,
         padding: const EdgeInsets.all(6),
         decoration: BoxDecoration(
           color: StudioColors.cream,
