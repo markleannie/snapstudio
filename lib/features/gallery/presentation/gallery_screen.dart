@@ -1,12 +1,9 @@
-import 'dart:io';
-
 import 'package:flutter/material.dart';
-import 'package:gal/gal.dart';
 import 'package:provider/provider.dart';
-import 'package:share_plus/share_plus.dart';
 
 import '../../../core/data/app_database.dart';
 import '../../../core/models/studio_models.dart';
+import '../../../core/platform/media_storage.dart';
 import '../../../core/state/studio_state.dart';
 import '../../../core/theme/studio_theme.dart';
 
@@ -196,8 +193,6 @@ class _CreationCard extends StatelessWidget {
   final Creation creation;
   @override
   Widget build(BuildContext context) {
-    final file = File(creation.imagePath);
-    final exists = file.existsSync();
     return Semantics(
       button: true,
       label:
@@ -224,13 +219,11 @@ class _CreationCard extends StatelessWidget {
                   borderRadius: BorderRadius.circular(12),
                   child: Container(
                     color: StudioColors.blush,
-                    child: exists
-                        ? Image.file(
-                            file,
-                            fit: BoxFit.cover,
-                            errorBuilder: (_, _, _) => const _MissingImage(),
-                          )
-                        : const _MissingImage(),
+                    child: Image(
+                      image: imageProvider(creation.imagePath),
+                      fit: BoxFit.cover,
+                      errorBuilder: (_, _, _) => const _MissingImage(),
+                    ),
                   ),
                 ),
               ),
@@ -287,8 +280,8 @@ class _CreationDialog extends StatelessWidget {
             constraints: const BoxConstraints(maxHeight: 500),
             child: ClipRRect(
               borderRadius: BorderRadius.circular(10),
-              child: Image.file(
-                File(creation.imagePath),
+              child: Image(
+                image: imageProvider(creation.imagePath),
                 fit: BoxFit.contain,
                 errorBuilder: (_, _, _) => const _MissingImage(),
               ),
@@ -309,19 +302,33 @@ class _CreationDialog extends StatelessWidget {
             children: [
               IconButton(
                 tooltip: 'Share',
-                onPressed: () => SharePlus.instance.share(
-                  ShareParams(files: [XFile(creation.imagePath)]),
-                ),
+                onPressed: () async {
+                  try {
+                    await shareImage(creation.imagePath);
+                  } catch (error) {
+                    if (context.mounted) {
+                      ScaffoldMessenger.of(context).showSnackBar(
+                        SnackBar(content: Text('Could not share: $error')),
+                      );
+                    }
+                  }
+                },
                 icon: const Icon(Icons.ios_share_rounded),
               ),
               IconButton(
-                tooltip: 'Save to Photos',
+                tooltip: isBrowser ? 'Download image' : 'Save to Photos',
                 onPressed: () async {
                   try {
-                    await Gal.putImage(creation.imagePath);
+                    await saveImageToDevice(creation.imagePath);
                     if (context.mounted) {
                       ScaffoldMessenger.of(context).showSnackBar(
-                        const SnackBar(content: Text('Saved to Photos.')),
+                        SnackBar(
+                          content: Text(
+                            isBrowser
+                                ? 'Image download started.'
+                                : 'Saved to Photos.',
+                          ),
+                        ),
                       );
                     }
                   } catch (error) {

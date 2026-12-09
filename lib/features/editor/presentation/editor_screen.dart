@@ -1,14 +1,11 @@
 import 'dart:async';
-import 'dart:io';
 
 import 'package:flutter/material.dart';
-import 'package:gal/gal.dart';
 import 'package:go_router/go_router.dart';
-import 'package:path_provider/path_provider.dart';
 import 'package:provider/provider.dart';
-import 'package:share_plus/share_plus.dart';
 
 import '../../../core/models/studio_models.dart';
+import '../../../core/platform/media_storage.dart';
 import '../../../core/services/composition_service.dart';
 import '../../../core/state/studio_state.dart';
 import '../../../core/theme/studio_theme.dart';
@@ -22,7 +19,7 @@ class EditorScreen extends StatefulWidget {
 }
 
 class _EditorScreenState extends State<EditorScreen> {
-  File? _preview;
+  String? _preview;
   bool _rendering = false;
   bool _renderQueued = false;
   bool _saved = false;
@@ -61,17 +58,20 @@ class _EditorScreenState extends State<EditorScreen> {
     setState(() => _rendering = true);
     try {
       final state = context.read<StudioState>();
-      final temp = await getTemporaryDirectory();
-      final file = await CompositionService.render(
+      final bytes = await CompositionService.render(
         photoPaths: state.sessionFrames.map((frame) => frame.path).toList(),
         template: state.compositionTemplate,
         filter: state.selectedFilter,
         intensity: _intensity,
-        outputPath: '${temp.path}/snapstudio-preview.jpg',
         caption: state.caption,
         stickers: state.stickerLayers,
       );
-      if (mounted) setState(() => _preview = file);
+      final preview = await saveImageBytes(
+        bytes,
+        fileName: 'snapstudio-preview.jpg',
+        temporary: true,
+      );
+      if (mounted) setState(() => _preview = preview);
     } catch (error) {
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
@@ -91,7 +91,7 @@ class _EditorScreenState extends State<EditorScreen> {
 
   Future<void> _save() async {
     try {
-      final file = await context.read<StudioState>().saveComposition();
+      final path = await context.read<StudioState>().saveComposition();
       if (!mounted) return;
       setState(() => _saved = true);
       ScaffoldMessenger.of(context).showSnackBar(
@@ -104,7 +104,7 @@ class _EditorScreenState extends State<EditorScreen> {
           borderRadius: BorderRadius.vertical(top: Radius.circular(26)),
         ),
         builder: (sheetContext) => _SavedActionsSheet(
-          path: file.path,
+          path: path,
           onGallery: () {
             Navigator.pop(sheetContext);
             context.go('/gallery');
@@ -170,8 +170,8 @@ class _EditorScreenState extends State<EditorScreen> {
                             )
                           : ClipRRect(
                               borderRadius: BorderRadius.circular(2),
-                              child: Image.file(
-                                _preview!,
+                              child: Image(
+                                image: imageProvider(_preview!),
                                 fit: BoxFit.contain,
                                 gaplessPlayback: true,
                               ),
@@ -452,21 +452,25 @@ class _SavedActionsSheet extends StatelessWidget {
           ),
           const SizedBox(height: 18),
           SoftButton(
-            label: 'Save to Photos',
+            label: isBrowser ? 'Download image' : 'Save to Photos',
             icon: Icons.download_rounded,
             onPressed: () async {
               try {
-                await Gal.putImage(path);
+                await saveImageToDevice(path);
                 if (context.mounted) {
                   Navigator.pop(context);
                   ScaffoldMessenger.of(context).showSnackBar(
-                    const SnackBar(content: Text('Saved to Photos.')),
+                    SnackBar(
+                      content: Text(
+                        isBrowser ? 'Image download started.' : 'Saved to Photos.',
+                      ),
+                    ),
                   );
                 }
               } catch (error) {
                 if (context.mounted) {
                   ScaffoldMessenger.of(context).showSnackBar(
-                    SnackBar(content: Text('Could not save to Photos: $error')),
+                    SnackBar(content: Text('Could not save image: $error')),
                   );
                 }
               }
@@ -477,9 +481,7 @@ class _SavedActionsSheet extends StatelessWidget {
             label: 'Share strip',
             icon: Icons.ios_share_rounded,
             secondary: true,
-            onPressed: () => SharePlus.instance.share(
-              ShareParams(files: [XFile(path)], title: 'My SNAPSTUDIO strip'),
-            ),
+            onPressed: () => shareImage(path, title: 'My SNAPSTUDIO strip'),
           ),
           const SizedBox(height: 8),
           TextButton(onPressed: onGallery, child: const Text('Go to gallery')),

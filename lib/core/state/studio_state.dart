@@ -1,13 +1,12 @@
-import 'dart:io';
 import 'dart:convert';
 
 import 'package:flutter/material.dart';
-import 'package:path_provider/path_provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:uuid/uuid.dart';
 
 import '../data/app_database.dart';
 import '../models/studio_models.dart';
+import '../platform/media_storage.dart';
 import '../services/composition_service.dart';
 
 class StudioState extends ChangeNotifier {
@@ -146,8 +145,7 @@ class StudioState extends ChangeNotifier {
   Future<void> cleanupSessionFiles() async {
     if (saveOriginals) return;
     for (final frame in sessionFrames) {
-      final file = File(frame.path);
-      if (await file.exists()) await file.delete();
+      await deleteImage(frame.path);
     }
   }
 
@@ -180,30 +178,28 @@ class StudioState extends ChangeNotifier {
     notifyListeners();
   }
 
-  Future<File> saveComposition() async {
+  Future<String> saveComposition() async {
     busy = true;
     errorMessage = null;
     notifyListeners();
     try {
-      final directory = await getApplicationDocumentsDirectory();
       final id = _uuid.v4();
       final extension = exportFormat == 'png' ? 'png' : 'jpg';
-      final output = '${directory.path}/creations/$id.$extension';
-      final result = await CompositionService.render(
+      final bytes = await CompositionService.render(
         photoPaths: sessionFrames.map((frame) => frame.path).toList(),
         template: compositionTemplate,
         filter: selectedFilter,
         intensity: filterIntensity,
-        outputPath: output,
         quality: exportQuality,
         format: exportFormat,
         caption: caption,
         stickers: stickerLayers,
       );
+      final path = await saveImageBytes(bytes, fileName: '$id.$extension');
       await database.saveCreation(
         Creation(
           id: id,
-          imagePath: result.path,
+          imagePath: path,
           templateId: selectedTemplateId,
           filterName: selectedFilterName,
           caption: caption,
@@ -212,7 +208,7 @@ class StudioState extends ChangeNotifier {
         ),
       );
       await refreshGallery();
-      return result;
+      return path;
     } catch (error) {
       errorMessage = error.toString();
       rethrow;
@@ -224,15 +220,13 @@ class StudioState extends ChangeNotifier {
 
   Future<void> deleteCreation(Creation creation) async {
     await database.removeCreation(creation.id);
-    final file = File(creation.imagePath);
-    if (await file.exists()) await file.delete();
+    await deleteImage(creation.imagePath);
     await refreshGallery();
   }
 
   Future<void> clearGallery() async {
     for (final creation in creations) {
-      final file = File(creation.imagePath);
-      if (await file.exists()) await file.delete();
+      await deleteImage(creation.imagePath);
       await database.removeCreation(creation.id);
     }
     await refreshGallery();

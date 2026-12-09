@@ -1,10 +1,9 @@
-import 'dart:io';
-
 import 'package:flutter/material.dart';
 import 'package:go_router/go_router.dart';
 import 'package:provider/provider.dart';
 
 import '../../../core/models/studio_models.dart';
+import '../../../core/platform/media_storage.dart';
 import '../../../core/state/studio_state.dart';
 import '../../../core/theme/studio_theme.dart';
 import '../../../shared/widgets/studio_mark.dart';
@@ -172,8 +171,8 @@ class HomeScreen extends StatelessWidget {
                       ),
                       child: ClipRRect(
                         borderRadius: BorderRadius.circular(10),
-                        child: Image.file(
-                          File(creation.imagePath),
+                        child: Image(
+                          image: imageProvider(creation.imagePath),
                           fit: BoxFit.cover,
                           errorBuilder: (_, _, _) => const ColoredBox(
                             color: StudioColors.blush,

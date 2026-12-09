@@ -1,16 +1,14 @@
 import 'dart:async';
-import 'dart:io';
 
 import 'package:camera/camera.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:go_router/go_router.dart';
-import 'package:path_provider/path_provider.dart';
-import 'package:permission_handler/permission_handler.dart';
 import 'package:provider/provider.dart';
 import 'package:uuid/uuid.dart';
 
 import '../../../core/models/studio_models.dart';
+import '../../../core/platform/media_storage.dart';
 import '../../../core/state/studio_state.dart';
 import '../../../core/theme/studio_theme.dart';
 
@@ -29,7 +27,10 @@ class _CaptureScreenState extends State<CaptureScreen>
   bool _running = false;
   bool _reviewing = false;
   bool _flash = false;
+  bool _screenFlashMode = false;
+  bool _screenFlash = false;
   bool _flashFrame = false;
+  bool _closing = false;
   double _zoom = 1;
   double _maxZoom = 1;
   int? _retakeIndex;
@@ -43,7 +44,9 @@ class _CaptureScreenState extends State<CaptureScreen>
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
-    _state.beginSession(notify: false);
+    _reviewing =
+        _state.sessionFrames.length >= _state.shotCount &&
+        _state.sessionFrames.isNotEmpty;
     _initializeCamera();
   }
 
@@ -55,19 +58,11 @@ class _CaptureScreenState extends State<CaptureScreen>
       });
     }
     try {
-      if (!Platform.isAndroid && !Platform.isIOS) {
-        _cameraError =
-            'Camera capture is available on Android and iOS. Use the desktop preview to explore SNAPSTUDIO, then try the booth on a phone.';
+      if (!cameraIsSupported) {
+        _cameraError = 'Camera capture is not available on this device.';
         return;
       }
-      final permission = await Permission.camera.request();
-      if (!permission.isGranted) {
-        throw StateError(
-          permission.isPermanentlyDenied
-              ? 'Camera access is turned off. Open Settings to allow SNAPSTUDIO to use your camera.'
-              : 'Camera permission is needed to enter the booth.',
-        );
-      }
+      await requestCameraPermission();
       _cameras = await availableCameras();
       if (_cameras.isEmpty) {
         throw StateError('No camera was found on this device.');
@@ -114,7 +109,14 @@ class _CaptureScreenState extends State<CaptureScreen>
       _maxZoom = 1;
     }
     _zoom = 1;
-    await controller.setFlashMode(_flash ? FlashMode.torch : FlashMode.off);
+    try {
+      await controller.setFlashMode(_flash ? FlashMode.torch : FlashMode.off);
+    } catch (_) {
+      // Some browser cameras do not expose torch controls. Keep the preview
+      // available so capture and camera switching still work.
+      _flash = false;
+      _screenFlashMode = false;
+    }
     if (mounted) setState(() {});
   }
 
@@ -145,36 +147,84 @@ class _CaptureScreenState extends State<CaptureScreen>
   }
 
   Future<void> _switchCamera() async {
-    if (_cameras.length < 2 || _running) return;
+    if (_running) return;
+    if (_cameras.length < 2) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('No alternate camera is available.')),
+      );
+      return;
+    }
     setState(() => _loading = true);
     _cameraIndex = (_cameraIndex + 1) % _cameras.length;
-    await context.read<StudioState>().setCameraPreference(
-      _cameras[_cameraIndex].lensDirection == CameraLensDirection.front,
-    );
     try {
       await _startController(_cameras[_cameraIndex]);
+      if (!mounted) return;
+      await context.read<StudioState>().setCameraPreference(
+        _cameras[_cameraIndex].lensDirection == CameraLensDirection.front,
+      );
     } catch (error) {
-      _cameraError = error.toString();
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Could not switch camera: $error')),
+        );
+      }
+    } finally {
+      if (mounted) setState(() => _loading = false);
     }
-    if (mounted) setState(() => _loading = false);
   }
 
   Future<void> _toggleFlash() async {
     final controller = _controller;
-    if (controller == null || !controller.value.isInitialized) return;
+    if (controller == null || !controller.value.isInitialized) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Camera is still starting. Try again.')),
+      );
+      return;
+    }
+    if (_flash && _screenFlashMode) {
+      setState(() {
+        _flash = false;
+        _screenFlashMode = false;
+      });
+      return;
+    }
     try {
       final next = !_flash;
       await controller.setFlashMode(next ? FlashMode.torch : FlashMode.off);
-      if (mounted) setState(() => _flash = next);
-    } catch (_) {
       if (mounted) {
+        setState(() {
+          _flash = next;
+          _screenFlashMode = false;
+        });
+      }
+    } catch (_) {
+      if (mounted && !_flash) {
+        setState(() {
+          _flash = true;
+          _screenFlashMode = true;
+        });
         ScaffoldMessenger.of(context).showSnackBar(
           const SnackBar(
-            content: Text('Flash is not available on this camera.'),
+            content: Text('Using screen flash; camera torch is unavailable.'),
           ),
+        );
+      } else if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('Could not turn off the flash.')),
         );
       }
     }
+  }
+
+  void _closeCapture() {
+    if (_closing) return;
+    _closing = true;
+    final controller = _controller;
+    _controller = null;
+    _running = false;
+    _countdown = null;
+    GoRouter.of(context).go('/booth');
+    if (controller != null) unawaited(controller.dispose());
   }
 
   Future<void> _runSequence() async {
@@ -193,13 +243,13 @@ class _CaptureScreenState extends State<CaptureScreen>
             _state.shotCount,
           )
         : 1;
-    for (var index = 0; index < total && mounted; index++) {
+    for (var index = 0; index < total && mounted && !_closing; index++) {
       for (var remaining = _state.captureTimer; remaining > 0; remaining--) {
-        if (!mounted) return;
+        if (!mounted || _closing) return;
         setState(() => _countdown = remaining);
         await Future<void>.delayed(const Duration(seconds: 1));
       }
-      if (!mounted) return;
+      if (!mounted || _closing) return;
       if (!controller.value.isInitialized) {
         setState(() {
           _running = false;
@@ -208,12 +258,19 @@ class _CaptureScreenState extends State<CaptureScreen>
         return;
       }
       try {
+        if (_flash && _screenFlashMode) {
+          setState(() => _screenFlash = true);
+          await Future<void>.delayed(const Duration(milliseconds: 450));
+          if (!mounted || _closing) return;
+        }
         final capture = await controller.takePicture();
-        final appDirectory = await getApplicationDocumentsDirectory();
-        final folder = Directory('${appDirectory.path}/sessions');
-        await folder.create(recursive: true);
-        final savedPath = '${folder.path}/${const Uuid().v4()}.jpg';
-        await File(capture.path).copy(savedPath);
+        if (!mounted || _closing) return;
+        if (_screenFlash && mounted) setState(() => _screenFlash = false);
+        final savedPath = await saveImageBytes(
+          await capture.readAsBytes(),
+          fileName: '${const Uuid().v4()}.jpg',
+          temporary: true,
+        );
         if (retake != null) {
           _state.replaceFrame(retake, savedPath);
           _retakeIndex = null;
@@ -230,6 +287,7 @@ class _CaptureScreenState extends State<CaptureScreen>
         if (mounted) setState(() => _flashFrame = false);
         await Future<void>.delayed(const Duration(milliseconds: 440));
       } catch (error) {
+        if (mounted && _screenFlash) setState(() => _screenFlash = false);
         if (mounted) {
           setState(() {
             _running = false;
@@ -267,20 +325,25 @@ class _CaptureScreenState extends State<CaptureScreen>
               child: Row(
                 children: [
                   IconButton(
-                    onPressed: () => context.go('/booth'),
+                    tooltip: 'Close booth',
+                    onPressed: _closeCapture,
                     icon: const Icon(Icons.close_rounded, color: Colors.white),
                   ),
-                  const Spacer(),
-                  Text(
-                    '${template.name}  ·  ${filter.name}',
-                    style: const TextStyle(
-                      color: Colors.white,
-                      fontWeight: FontWeight.w600,
-                      fontSize: 12,
+                  Expanded(
+                    child: Text(
+                      '${template.name}  ·  ${filter.name}',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      textAlign: TextAlign.center,
+                      style: const TextStyle(
+                        color: Colors.white,
+                        fontWeight: FontWeight.w600,
+                        fontSize: 12,
+                      ),
                     ),
                   ),
-                  const Spacer(),
                   IconButton(
+                    tooltip: _flash ? 'Turn flash off' : 'Turn flash on',
                     onPressed: _toggleFlash,
                     icon: Icon(
                       _flash ? Icons.flash_on_rounded : Icons.flash_off_rounded,
@@ -288,6 +351,7 @@ class _CaptureScreenState extends State<CaptureScreen>
                     ),
                   ),
                   IconButton(
+                    tooltip: 'Switch camera',
                     onPressed: _switchCamera,
                     icon: const Icon(
                       Icons.flip_camera_android_rounded,
@@ -372,15 +436,13 @@ class _CaptureScreenState extends State<CaptureScreen>
                                       ),
                                       const SizedBox(height: 12),
                                       if (_cameraError != null &&
-                                          (Platform.isAndroid ||
-                                              Platform.isIOS))
+                                          cameraIsSupported)
                                         TextButton(
                                           onPressed: _initializeCamera,
                                           child: const Text('Try again'),
                                         ),
                                       if (_cameraError != null &&
-                                          !Platform.isAndroid &&
-                                          !Platform.isIOS)
+                                          !cameraIsSupported)
                                         TextButton(
                                           onPressed: () => context.go('/booth'),
                                           child: const Text(
@@ -503,7 +565,7 @@ class _CaptureScreenState extends State<CaptureScreen>
                             ),
                           ),
                         ),
-                      if (_flashFrame)
+                      if (_flashFrame || _screenFlash)
                         Positioned.fill(
                           child: Container(
                             color: Colors.white.withValues(alpha: .9),
@@ -721,48 +783,52 @@ class _ReviewPanel extends StatelessWidget {
               crossAxisSpacing: 9,
               childAspectRatio: .82,
             ),
-            itemBuilder: (context, index) => InkWell(
-              onTap: () => onRetake(index),
-              borderRadius: BorderRadius.circular(12),
-              child: Stack(
-                fit: StackFit.expand,
-                children: [
-                  ClipRRect(
-                    borderRadius: BorderRadius.circular(12),
-                    child: Image.file(
-                      File(frames[index].path),
-                      fit: BoxFit.cover,
-                    ),
-                  ),
-                  Positioned(
-                    right: 6,
-                    top: 6,
-                    child: Container(
-                      padding: const EdgeInsets.all(5),
-                      decoration: const BoxDecoration(
-                        color: Colors.black54,
-                        shape: BoxShape.circle,
-                      ),
-                      child: const Icon(
-                        Icons.refresh_rounded,
-                        color: Colors.white,
-                        size: 15,
+            itemBuilder: (context, index) => Semantics(
+              button: true,
+              label: 'Retake frame ${index + 1}',
+              child: InkWell(
+                onTap: () => onRetake(index),
+                borderRadius: BorderRadius.circular(12),
+                child: Stack(
+                  fit: StackFit.expand,
+                  children: [
+                    ClipRRect(
+                      borderRadius: BorderRadius.circular(12),
+                      child: Image(
+                        image: imageProvider(frames[index].path),
+                        fit: BoxFit.cover,
                       ),
                     ),
-                  ),
-                  Positioned(
-                    left: 8,
-                    bottom: 7,
-                    child: Text(
-                      '${index + 1}',
-                      style: const TextStyle(
-                        color: Colors.white,
-                        fontWeight: FontWeight.w800,
-                        shadows: [Shadow(blurRadius: 4, color: Colors.black)],
+                    Positioned(
+                      right: 6,
+                      top: 6,
+                      child: Container(
+                        padding: const EdgeInsets.all(5),
+                        decoration: const BoxDecoration(
+                          color: Colors.black54,
+                          shape: BoxShape.circle,
+                        ),
+                        child: const Icon(
+                          Icons.refresh_rounded,
+                          color: Colors.white,
+                          size: 15,
+                        ),
                       ),
                     ),
-                  ),
-                ],
+                    Positioned(
+                      left: 8,
+                      bottom: 7,
+                      child: Text(
+                        '${index + 1}',
+                        style: const TextStyle(
+                          color: Colors.white,
+                          fontWeight: FontWeight.w800,
+                          shadows: [Shadow(blurRadius: 4, color: Colors.black)],
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
               ),
             ),
           ),

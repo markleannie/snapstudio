@@ -196,7 +196,10 @@ class BoothScreen extends StatelessWidget {
             SoftButton(
               label: 'Enter the booth',
               icon: Icons.camera_alt_rounded,
-              onPressed: () => context.go('/capture'),
+              onPressed: () {
+                context.read<StudioState>().beginSession();
+                context.go('/capture');
+              },
             ),
             const SizedBox(height: 8),
             Center(

@@ -45,12 +45,11 @@ void main() {
       template: BoothTemplate.byId('pink_4'),
       filter: StudioFilter.byName('Soft Pink'),
       intensity: .8,
-      outputPath: '${directory.path}/strip.jpg',
       caption: 'Good day',
       stickers: ['heart'],
     );
 
-    final decoded = img.decodeImage(await result.readAsBytes());
+    final decoded = img.decodeImage(result);
     expect(decoded, isNotNull);
     expect(decoded!.width, 900);
     expect(decoded.height, 1800);

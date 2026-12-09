@@ -1,6 +1,6 @@
 import 'package:drift/drift.dart';
-import 'package:drift/native.dart';
-import 'package:drift_flutter/drift_flutter.dart';
+
+import '../platform/database_executor.dart';
 
 class Creation {
   const Creation({
@@ -22,8 +22,8 @@ class Creation {
 }
 
 class AppDatabase extends GeneratedDatabase {
-  AppDatabase() : super(driftDatabase(name: 'snapstudio'));
-  AppDatabase.forTesting() : super(NativeDatabase.memory());
+  AppDatabase() : super(createDatabaseExecutor());
+  AppDatabase.forTesting() : super(createDatabaseExecutor(inMemory: true));
   @override
   int get schemaVersion => 1;
   @override

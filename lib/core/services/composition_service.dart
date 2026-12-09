@@ -1,52 +1,50 @@
-import 'dart:io';
 import 'dart:isolate';
 import 'dart:math' as math;
 
+import 'package:flutter/foundation.dart';
 import 'package:image/image.dart' as img;
 
 import '../models/studio_models.dart';
+import '../platform/media_storage.dart';
 
 class CompositionService {
-  static Future<File> render({
+  static Future<Uint8List> render({
     required List<String> photoPaths,
     required BoothTemplate template,
     required StudioFilter filter,
     required double intensity,
-    required String outputPath,
     int quality = 95,
     String format = 'jpeg',
     String caption = '',
     List<String> stickers = const [],
   }) async {
-    return Isolate.run(
-      () => _renderSync(
-        photoPaths: photoPaths,
-        template: template,
-        filter: filter,
-        intensity: intensity,
-        outputPath: outputPath,
-        quality: quality,
-        format: format,
-        caption: caption,
-        stickers: stickers,
-      ),
+    if (photoPaths.isEmpty) {
+      throw StateError('Add at least one photo before saving.');
+    }
+    final photos = await Future.wait(photoPaths.map(readImageBytes));
+    final render = () => _renderSync(
+      photoBytes: photos,
+      template: template,
+      filter: filter,
+      intensity: intensity,
+      quality: quality,
+      format: format,
+      caption: caption,
+      stickers: stickers,
     );
+    return kIsWeb ? render() : Isolate.run(render);
   }
 
-  static Future<File> _renderSync({
-    required List<String> photoPaths,
+  static Uint8List _renderSync({
+    required List<Uint8List> photoBytes,
     required BoothTemplate template,
     required StudioFilter filter,
     required double intensity,
-    required String outputPath,
     required int quality,
     required String format,
     required String caption,
     required List<String> stickers,
-  }) async {
-    if (photoPaths.isEmpty) {
-      throw StateError('Add at least one photo before saving.');
-    }
+  }) {
     final width = template.landscape ? 1400 : 900;
     final height = template.landscape ? 900 : 1800;
     final canvas = img.Image(width: width, height: height);
@@ -70,9 +68,7 @@ class CompositionService {
     final frameHeight = (innerHeight - (rows - 1) * gap) ~/ rows;
 
     for (var index = 0; index < count; index++) {
-      final source = img.decodeImage(
-        await File(photoPaths[index % photoPaths.length]).readAsBytes(),
-      );
+      final source = img.decodeImage(photoBytes[index % photoBytes.length]);
       if (source == null) continue;
       final left = outer + (index % columns) * (frameWidth + gap);
       final top = outer + (index ~/ columns) * (frameHeight + gap);
@@ -88,10 +84,7 @@ class CompositionService {
     final bytes = format == 'png'
         ? img.encodePng(canvas)
         : img.encodeJpg(canvas, quality: quality.clamp(70, 100));
-    final file = File(outputPath);
-    await file.parent.create(recursive: true);
-    await file.writeAsBytes(bytes, flush: true);
-    return file;
+    return Uint8List.fromList(bytes);
   }
 
   static void _drawDecorations(
