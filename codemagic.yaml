@@ -3,8 +3,6 @@ workflows:
     name: SNAPSTUDIO iOS TestFlight
     max_build_duration: 120
     instance_type: mac_mini_m2
-    integrations:
-      app_store_connect: snapstudio_app_store_connect
     environment:
       groups:
         - snapstudio_ios_signing
@@ -42,5 +40,7 @@ workflows:
       - /tmp/xcodebuild_logs/*.log
     publishing:
       app_store_connect:
-        auth: integration
+        api_key: $APP_STORE_CONNECT_PRIVATE_KEY
+        key_id: $APP_STORE_CONNECT_KEY_IDENTIFIER
+        issuer_id: $APP_STORE_CONNECT_ISSUER_ID
         submit_to_testflight: true

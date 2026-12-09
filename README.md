@@ -31,10 +31,16 @@ The iOS target includes camera and Photos usage descriptions. Build it on macOS 
 The root-level `codemagic.yaml` defines the `snapstudio-ios-testflight` workflow. It builds a signed iOS IPA on Codemagic and uploads it to TestFlight. Before running it, you need:
 
 - An active Apple Developer Program membership and an app record in App Store Connect with bundle ID `com.snapstudio.snapstudio`.
-- An App Store Connect API key with App Manager access, added in Codemagic under Team integrations with the integration name `snapstudio_app_store_connect`.
-- A Codemagic secret environment variable group named `snapstudio_ios_signing` containing `CERTIFICATE_PRIVATE_KEY`. Generate a 2048-bit RSA private key in PEM format with `ssh-keygen -t rsa -b 2048 -m PEM -f ios_distribution_private_key -q -N ""`, then add the contents of that private key file as the secret variable. Keep this key in Codemagic; do not commit it.
+- An App Store Connect API key with App Manager access.
+- A Codemagic secret environment variable group named `snapstudio_ios_signing` containing:
+  - `APP_STORE_CONNECT_PRIVATE_KEY`: the contents of the downloaded `.p8` API key file.
+  - `APP_STORE_CONNECT_KEY_IDENTIFIER`: the API key's Key ID.
+  - `APP_STORE_CONNECT_ISSUER_ID`: the Issuer ID shown in App Store Connect.
+  - `CERTIFICATE_PRIVATE_KEY`: a 2048-bit RSA private key in PEM format. Generate it with `ssh-keygen -t rsa -b 2048 -m PEM -f ios_distribution_private_key -q -N ""`, then add the contents of that private key file.
 
-The workflow uses the App Store Connect integration to fetch or create the Apple Distribution certificate and App Store provisioning profile during the build. Connect this GitHub repository in Codemagic, scan the branch containing `codemagic.yaml`, and start the `SNAPSTUDIO iOS TestFlight` workflow. After the build finishes and Apple processes it, add your Apple ID as a TestFlight internal tester in App Store Connect. Accept Apple's invitation on your iPhone, install the TestFlight app, then install SNAPSTUDIO from there. Apple signing credentials and API keys belong in Codemagic, never in this repository.
+The workflow reads these values directly, so it does not require a named App Store Connect integration in Codemagic. Keep all private keys in Codemagic; do not commit them.
+
+The workflow uses these App Store Connect API key variables to fetch or create the Apple Distribution certificate and App Store provisioning profile during the build. Connect this GitHub repository in Codemagic, scan the branch containing `codemagic.yaml`, and start the `SNAPSTUDIO iOS TestFlight` workflow. After the build finishes and Apple processes it, add your Apple ID as a TestFlight internal tester in App Store Connect. Accept Apple's invitation on your iPhone, install the TestFlight app, then install SNAPSTUDIO from there. Apple signing credentials and API keys belong in Codemagic, never in this repository.
 
 ## Local data and permissions
 
