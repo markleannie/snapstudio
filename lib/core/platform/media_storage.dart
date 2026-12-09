@@ -3,7 +3,8 @@ import 'dart:typed_data';
 import 'package:flutter/widgets.dart';
 
 import 'media_storage_native.dart'
-    if (dart.library.html) 'media_storage_web.dart' as implementation;
+    if (dart.library.html) 'media_storage_web.dart'
+    as implementation;
 
 Future<String> saveImageBytes(
   Uint8List bytes, {
@@ -39,3 +40,5 @@ bool get cameraIsSupported => implementation.cameraIsSupported;
 
 Future<void> requestCameraPermission() =>
     implementation.requestCameraPermission();
+
+Future<bool> openCameraSettings() => implementation.openCameraSettings();

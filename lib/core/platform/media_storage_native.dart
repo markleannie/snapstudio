@@ -7,6 +7,8 @@ import 'package:path_provider/path_provider.dart';
 import 'package:permission_handler/permission_handler.dart';
 import 'package:share_plus/share_plus.dart';
 
+import 'camera_permission_error.dart';
+
 Future<String> saveImageBytes(
   Uint8List bytes, {
   required String fileName,
@@ -15,14 +17,17 @@ Future<String> saveImageBytes(
   final root = temporary
       ? await getTemporaryDirectory()
       : await getApplicationDocumentsDirectory();
-  final directory = Directory('${root.path}/${temporary ? 'previews' : 'creations'}');
+  final directory = Directory(
+    '${root.path}/${temporary ? 'previews' : 'creations'}',
+  );
   await directory.create(recursive: true);
   final file = File('${directory.path}/$fileName');
   await file.writeAsBytes(bytes, flush: true);
   return file.path;
 }
 
-Future<Uint8List> readImageBytes(String reference) => File(reference).readAsBytes();
+Future<Uint8List> readImageBytes(String reference) =>
+    File(reference).readAsBytes();
 
 Future<void> deleteImage(String reference) async {
   final file = File(reference);
@@ -31,12 +36,11 @@ Future<void> deleteImage(String reference) async {
 
 Future<bool> imageExists(String reference) => File(reference).exists();
 
-ImageProvider<Object> imageProvider(String reference) => FileImage(File(reference));
+ImageProvider<Object> imageProvider(String reference) =>
+    FileImage(File(reference));
 
-Future<void> shareImage(String reference, {String? title}) =>
-    SharePlus.instance.share(
-      ShareParams(files: [XFile(reference)], title: title),
-    );
+Future<void> shareImage(String reference, {String? title}) => SharePlus.instance
+    .share(ShareParams(files: [XFile(reference)], title: title));
 
 Future<void> saveImageToDevice(String reference) => Gal.putImage(reference);
 
@@ -47,10 +51,11 @@ bool get cameraIsSupported => Platform.isAndroid || Platform.isIOS;
 Future<void> requestCameraPermission() async {
   final permission = await Permission.camera.request();
   if (!permission.isGranted) {
-    throw StateError(
-      permission.isPermanentlyDenied
-          ? 'Camera access is turned off. Open Settings to allow SNAPSTUDIO to use your camera.'
-          : 'Camera permission is needed to enter the booth.',
+    throw CameraPermissionError(
+      permanentlyDenied: permission.isPermanentlyDenied,
+      restricted: permission.isRestricted,
     );
   }
 }
+
+Future<bool> openCameraSettings() => openAppSettings();

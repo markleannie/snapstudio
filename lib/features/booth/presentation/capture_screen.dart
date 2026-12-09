@@ -7,10 +7,12 @@ import 'package:go_router/go_router.dart';
 import 'package:provider/provider.dart';
 import 'package:uuid/uuid.dart';
 
+import '../../../core/platform/camera_permission_error.dart';
 import '../../../core/models/studio_models.dart';
 import '../../../core/platform/media_storage.dart';
 import '../../../core/state/studio_state.dart';
 import '../../../core/theme/studio_theme.dart';
+import '../services/booth_camera_session.dart';
 
 class CaptureScreen extends StatefulWidget {
   const CaptureScreen({super.key});
@@ -20,23 +22,25 @@ class CaptureScreen extends StatefulWidget {
 
 class _CaptureScreenState extends State<CaptureScreen>
     with WidgetsBindingObserver {
-  CameraController? _controller;
-  List<CameraDescription> _cameras = [];
-  int _cameraIndex = 0;
+  final BoothCameraSession _cameraSession = BoothCameraSession();
   bool _loading = true;
+  int _cameraWorkCount = 0;
   bool _running = false;
   bool _reviewing = false;
-  bool _flash = false;
-  bool _screenFlashMode = false;
-  bool _screenFlash = false;
   bool _flashFrame = false;
   bool _closing = false;
+  bool _torchBusy = false;
+  bool _appActive = true;
   double _zoom = 1;
   double _maxZoom = 1;
   int? _retakeIndex;
   int? _countdown;
+  int _sequenceId = 0;
   final GlobalKey _previewKey = GlobalKey();
   String? _cameraError;
+  bool _permissionPermanentlyDenied = false;
+  CameraController? _observedController;
+  Future<void> _lifecycleOperation = Future<void>.value();
 
   StudioState get _state => context.read<StudioState>();
 
@@ -50,117 +54,167 @@ class _CaptureScreenState extends State<CaptureScreen>
     _initializeCamera();
   }
 
+  void _beginCameraWork() {
+    _cameraWorkCount++;
+    if (mounted) setState(() => _loading = true);
+  }
+
+  void _endCameraWork() {
+    _cameraWorkCount = (_cameraWorkCount - 1).clamp(0, 1 << 20).toInt();
+    if (mounted) setState(() => _loading = _cameraWorkCount > 0);
+  }
+
   Future<void> _initializeCamera() async {
-    if (mounted) {
-      setState(() {
-        _loading = true;
-        _cameraError = null;
-      });
-    }
+    if (!mounted || _closing || !_appActive) return;
+    _beginCameraWork();
     try {
       if (!cameraIsSupported) {
-        _cameraError = 'Camera capture is not available on this device.';
-        return;
-      }
-      await requestCameraPermission();
-      _cameras = await availableCameras();
-      if (_cameras.isEmpty) {
-        throw StateError('No camera was found on this device.');
-      }
-      if (_state.preferFrontCamera) {
-        final frontIndex = _cameras.indexWhere(
-          (camera) => camera.lensDirection == CameraLensDirection.front,
+        throw UnsupportedError(
+          'Camera capture is available on Android, iOS, and supported browsers.',
         );
-        _cameraIndex = frontIndex >= 0 ? frontIndex : 0;
-      } else {
-        final backIndex = _cameras.indexWhere(
-          (camera) => camera.lensDirection == CameraLensDirection.back,
-        );
-        _cameraIndex = backIndex >= 0 ? backIndex : 0;
       }
-      _cameraIndex = _cameraIndex.clamp(0, _cameras.length - 1);
-      await _startController(_cameras[_cameraIndex]);
-    } catch (error) {
       if (mounted) {
-        setState(
-          () => _cameraError = error.toString().replaceFirst('Bad state: ', ''),
-        );
+        setState(() {
+          _cameraError = null;
+          _permissionPermanentlyDenied = false;
+        });
+      }
+      await _cameraSession.initialize(
+        preferFrontCamera: _state.preferFrontCamera,
+      );
+      _bindControllerListener();
+      if (!mounted || _closing || !_appActive) return;
+      try {
+        _maxZoom = await _cameraSession.getMaxZoomLevel();
+      } catch (error) {
+        _maxZoom = 1;
+        debugPrint('Camera zoom controls are unavailable: $error');
+      }
+      _zoom = 1;
+    } catch (error) {
+      if (mounted && _appActive && !_closing) {
+        setState(() {
+          _cameraError = error.toString().replaceFirst('Bad state: ', '');
+          _permissionPermanentlyDenied =
+              error is CameraPermissionError && error.permanentlyDenied;
+        });
       }
     } finally {
-      if (mounted) setState(() => _loading = false);
+      _endCameraWork();
     }
   }
 
-  Future<void> _startController(CameraDescription camera) async {
-    final old = _controller;
-    _controller = null;
-    if (old != null) await old.dispose();
-    final controller = CameraController(
-      camera,
-      ResolutionPreset.high,
-      enableAudio: false,
-      imageFormatGroup: ImageFormatGroup.jpeg,
-    );
-    _controller = controller;
-    await controller.initialize();
+  void _bindControllerListener() {
+    final next = _cameraSession.controller;
+    if (identical(next, _observedController)) return;
+    _observedController?.removeListener(_onControllerChanged);
+    _observedController = next;
+    next?.addListener(_onControllerChanged);
+  }
+
+  void _onControllerChanged() {
+    final description = _observedController?.value.errorDescription;
+    if (!mounted || description == null || description == _cameraError) return;
+    setState(() => _cameraError = description);
+    _sequenceId++;
+    _running = false;
+    _countdown = null;
+    unawaited(_releaseAfterCameraError());
+  }
+
+  Future<void> _releaseAfterCameraError() async {
+    _beginCameraWork();
     try {
-      _maxZoom = await controller.getMaxZoomLevel();
-    } catch (_) {
-      _maxZoom = 1;
+      await _cameraSession.release();
+      _bindControllerListener();
+    } catch (error, stack) {
+      FlutterError.reportError(
+        FlutterErrorDetails(
+          exception: error,
+          stack: stack,
+          library: 'SNAPSTUDIO camera',
+          context: ErrorDescription('while releasing a failed camera'),
+        ),
+      );
+    } finally {
+      _endCameraWork();
     }
-    _zoom = 1;
-    try {
-      await controller.setFlashMode(_flash ? FlashMode.torch : FlashMode.off);
-    } catch (_) {
-      // Some browser cameras do not expose torch controls. Keep the preview
-      // available so capture and camera switching still work.
-      _flash = false;
-      _screenFlashMode = false;
-    }
-    if (mounted) setState(() {});
   }
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state == AppLifecycleState.inactive ||
-        state == AppLifecycleState.paused) {
-      _controller?.dispose();
-      _controller = null;
-      if (mounted) {
-        setState(() {
-          _running = false;
-          _countdown = null;
-        });
-      }
-    } else if (state == AppLifecycleState.resumed &&
-        _cameras.isNotEmpty &&
-        mounted) {
-      _initializeCamera();
+        state == AppLifecycleState.paused ||
+        state == AppLifecycleState.hidden ||
+        state == AppLifecycleState.detached) {
+      _appActive = false;
+      _sequenceId++;
+      _running = false;
+      _countdown = null;
+      _lifecycleOperation = _releaseForLifecycle();
+    } else if (state == AppLifecycleState.resumed && mounted && !_closing) {
+      _appActive = true;
+      _lifecycleOperation = _resumeAfterLifecycle(_lifecycleOperation);
     }
+  }
+
+  Future<void> _releaseForLifecycle() async {
+    _beginCameraWork();
+    try {
+      await _cameraSession.release();
+      _bindControllerListener();
+    } catch (error, stack) {
+      if (mounted) {
+        setState(() => _cameraError = 'Could not release the camera: $error');
+      }
+      FlutterError.reportError(
+        FlutterErrorDetails(
+          exception: error,
+          stack: stack,
+          library: 'SNAPSTUDIO camera',
+          context: ErrorDescription('while pausing the camera'),
+        ),
+      );
+    } finally {
+      _endCameraWork();
+    }
+  }
+
+  Future<void> _resumeAfterLifecycle(Future<void> previous) async {
+    await previous;
+    if (mounted && _appActive && !_closing) await _initializeCamera();
   }
 
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
-    _controller?.dispose();
+    _sequenceId++;
+    _observedController?.removeListener(_onControllerChanged);
+    unawaited(
+      _cameraSession.dispose().catchError((Object error, StackTrace stack) {
+        FlutterError.reportError(
+          FlutterErrorDetails(
+            exception: error,
+            stack: stack,
+            library: 'SNAPSTUDIO camera',
+            context: ErrorDescription('while disposing the camera session'),
+          ),
+        );
+      }),
+    );
     super.dispose();
   }
 
   Future<void> _switchCamera() async {
-    if (_running) return;
-    if (_cameras.length < 2) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('No alternate camera is available.')),
-      );
-      return;
-    }
-    setState(() => _loading = true);
-    _cameraIndex = (_cameraIndex + 1) % _cameras.length;
+    if (_running || _loading || _closing) return;
+    _beginCameraWork();
     try {
-      await _startController(_cameras[_cameraIndex]);
+      await _cameraSession.switchFacingCamera();
+      _bindControllerListener();
       if (!mounted) return;
       await context.read<StudioState>().setCameraPreference(
-        _cameras[_cameraIndex].lensDirection == CameraLensDirection.front,
+        _cameraSession.controller?.description.lensDirection ==
+            CameraLensDirection.front,
       );
     } catch (error) {
       if (mounted) {
@@ -169,69 +223,90 @@ class _CaptureScreenState extends State<CaptureScreen>
         );
       }
     } finally {
-      if (mounted) setState(() => _loading = false);
+      _endCameraWork();
     }
   }
 
   Future<void> _toggleFlash() async {
-    final controller = _controller;
-    if (controller == null || !controller.value.isInitialized) {
+    if (_torchBusy || _loading || _closing) return;
+    if (!_cameraSession.isInitialized) {
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(content: Text('Camera is still starting. Try again.')),
       );
       return;
     }
-    if (_flash && _screenFlashMode) {
-      setState(() {
-        _flash = false;
-        _screenFlashMode = false;
-      });
+    if (!_cameraSession.torchEnabled &&
+        _cameraSession.torchAvailability == TorchAvailability.unavailable) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('Flash torch is not supported by this camera.'),
+        ),
+      );
       return;
     }
+    final enable = !_cameraSession.torchEnabled;
+    setState(() => _torchBusy = true);
     try {
-      final next = !_flash;
-      await controller.setFlashMode(next ? FlashMode.torch : FlashMode.off);
+      await _cameraSession.setTorchEnabled(enable);
+    } catch (error) {
       if (mounted) {
-        setState(() {
-          _flash = next;
-          _screenFlashMode = false;
-        });
+        final message =
+            _cameraSession.torchAvailability == TorchAvailability.unavailable
+            ? 'Flash torch is not supported by this camera.'
+            : 'Could not ${enable ? 'turn on' : 'turn off'} the flash: $error';
+        ScaffoldMessenger.of(
+          context,
+        ).showSnackBar(SnackBar(content: Text(message)));
       }
-    } catch (_) {
-      if (mounted && !_flash) {
-        setState(() {
-          _flash = true;
-          _screenFlashMode = true;
-        });
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(
-            content: Text('Using screen flash; camera torch is unavailable.'),
-          ),
-        );
-      } else if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(content: Text('Could not turn off the flash.')),
-        );
-      }
+    } finally {
+      if (mounted) setState(() => _torchBusy = false);
     }
   }
 
-  void _closeCapture() {
+  Future<void> _closeCapture() => _leaveCapture('/booth');
+
+  Future<void> _continueToEdit() => _leaveCapture('/edit');
+
+  Future<void> _leaveCapture(String destination) async {
     if (_closing) return;
     _closing = true;
-    final controller = _controller;
-    _controller = null;
+    _sequenceId++;
     _running = false;
     _countdown = null;
-    GoRouter.of(context).go('/booth');
-    if (controller != null) unawaited(controller.dispose());
+    _beginCameraWork();
+    try {
+      await _cameraSession.dispose();
+      _bindControllerListener();
+    } catch (error, stack) {
+      FlutterError.reportError(
+        FlutterErrorDetails(
+          exception: error,
+          stack: stack,
+          library: 'SNAPSTUDIO camera',
+          context: ErrorDescription('while leaving the camera screen'),
+        ),
+      );
+    } finally {
+      _endCameraWork();
+    }
+    if (mounted) GoRouter.of(context).go(destination);
   }
 
   Future<void> _runSequence() async {
-    final controller = _controller;
-    if (controller == null || !controller.value.isInitialized || _running) {
+    if (!_cameraSession.isInitialized ||
+        _running ||
+        _loading ||
+        _closing ||
+        !_appActive) {
+      if (mounted && !_cameraSession.isInitialized) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('Wait for the camera to be ready.')),
+        );
+      }
       return;
     }
+    final sequence = ++_sequenceId;
+    final messenger = ScaffoldMessenger.of(context);
     setState(() {
       _running = true;
       _reviewing = false;
@@ -243,78 +318,107 @@ class _CaptureScreenState extends State<CaptureScreen>
             _state.shotCount,
           )
         : 1;
-    for (var index = 0; index < total && mounted && !_closing; index++) {
-      for (var remaining = _state.captureTimer; remaining > 0; remaining--) {
-        if (!mounted || _closing) return;
-        setState(() => _countdown = remaining);
-        await Future<void>.delayed(const Duration(seconds: 1));
+    try {
+      for (
+        var index = 0;
+        index < total && _isCurrentSequence(sequence);
+        index++
+      ) {
+        for (var remaining = _state.captureTimer; remaining > 0; remaining--) {
+          if (!_isCurrentSequence(sequence)) return;
+          setState(() => _countdown = remaining);
+          await Future<void>.delayed(const Duration(seconds: 1));
+        }
+        if (!_isCurrentSequence(sequence) || !_cameraSession.isInitialized) {
+          return;
+        }
+        try {
+          final capture = await _cameraSession.takePicture();
+          if (!_isCurrentSequence(sequence)) return;
+          final bytes = await capture.readAsBytes();
+          if (!_isCurrentSequence(sequence)) return;
+          final savedPath = await saveImageBytes(
+            bytes,
+            fileName: '${const Uuid().v4()}.jpg',
+            temporary: true,
+          );
+          if (!_isCurrentSequence(sequence)) {
+            await deleteImage(savedPath);
+            return;
+          }
+          if (retake != null) {
+            _state.replaceFrame(retake, savedPath);
+            _retakeIndex = null;
+          } else {
+            _state.addFrame(savedPath);
+          }
+          if (_state.haptics) HapticFeedback.lightImpact();
+          if (_state.soundEffects) SystemSound.play(SystemSoundType.click);
+          setState(() {
+            _countdown = null;
+            _flashFrame = true;
+          });
+          await Future<void>.delayed(const Duration(milliseconds: 170));
+          if (_isCurrentSequence(sequence)) {
+            setState(() => _flashFrame = false);
+          }
+          await Future<void>.delayed(const Duration(milliseconds: 440));
+        } catch (error) {
+          if (_isCurrentSequence(sequence)) {
+            messenger.showSnackBar(
+              SnackBar(content: Text('Could not capture this frame: $error')),
+            );
+          }
+          return;
+        }
       }
-      if (!mounted || _closing) return;
-      if (!controller.value.isInitialized) {
+      if (_isCurrentSequence(sequence)) {
+        setState(() {
+          _countdown = null;
+          _reviewing = _state.sessionFrames.length >= _state.shotCount;
+        });
+      }
+    } finally {
+      if (mounted && sequence == _sequenceId) {
         setState(() {
           _running = false;
           _countdown = null;
         });
-        return;
-      }
-      try {
-        if (_flash && _screenFlashMode) {
-          setState(() => _screenFlash = true);
-          await Future<void>.delayed(const Duration(milliseconds: 450));
-          if (!mounted || _closing) return;
-        }
-        final capture = await controller.takePicture();
-        if (!mounted || _closing) return;
-        if (_screenFlash && mounted) setState(() => _screenFlash = false);
-        final savedPath = await saveImageBytes(
-          await capture.readAsBytes(),
-          fileName: '${const Uuid().v4()}.jpg',
-          temporary: true,
-        );
-        if (retake != null) {
-          _state.replaceFrame(retake, savedPath);
-          _retakeIndex = null;
-        } else {
-          _state.addFrame(savedPath);
-        }
-        if (_state.haptics) HapticFeedback.lightImpact();
-        if (_state.soundEffects) SystemSound.play(SystemSoundType.click);
-        setState(() {
-          _countdown = null;
-          _flashFrame = true;
-        });
-        await Future<void>.delayed(const Duration(milliseconds: 170));
-        if (mounted) setState(() => _flashFrame = false);
-        await Future<void>.delayed(const Duration(milliseconds: 440));
-      } catch (error) {
-        if (mounted && _screenFlash) setState(() => _screenFlash = false);
-        if (mounted) {
-          setState(() {
-            _running = false;
-            _countdown = null;
-          });
-          ScaffoldMessenger.of(context).showSnackBar(
-            SnackBar(content: Text('Could not capture this frame: $error')),
-          );
-        }
-        return;
       }
     }
-    if (mounted) {
-      setState(() {
-        _running = false;
-        _countdown = null;
-        _reviewing = _state.sessionFrames.length >= _state.shotCount;
-      });
+  }
+
+  bool _isCurrentSequence(int sequence) =>
+      mounted && !_closing && _appActive && sequence == _sequenceId;
+
+  Future<void> _focusAt(Offset point, Size size) async {
+    try {
+      await _cameraSession.setFocusPoint(
+        Offset(
+          (point.dx / size.width).clamp(0.0, 1.0),
+          (point.dy / size.height).clamp(0.0, 1.0),
+        ),
+      );
+    } catch (error) {
+      if (mounted && !_closing) {
+        ScaffoldMessenger.of(
+          context,
+        ).showSnackBar(SnackBar(content: Text('Could not focus here: $error')));
+      }
     }
   }
 
   @override
   Widget build(BuildContext context) {
     final state = context.watch<StudioState>();
+    final messenger = ScaffoldMessenger.of(context);
     final template = state.selectedTemplate;
     final filter = state.selectedFilter;
-    final controller = _controller;
+    final controller = _cameraSession.controller;
+    final previewReady =
+        controller != null &&
+        controller.value.isInitialized &&
+        _cameraError == null;
     return Scaffold(
       backgroundColor: const Color(0xFF18151A),
       body: SafeArea(
@@ -326,7 +430,7 @@ class _CaptureScreenState extends State<CaptureScreen>
                 children: [
                   IconButton(
                     tooltip: 'Close booth',
-                    onPressed: _closeCapture,
+                    onPressed: _closing ? null : () => _closeCapture(),
                     icon: const Icon(Icons.close_rounded, color: Colors.white),
                   ),
                   Expanded(
@@ -343,16 +447,32 @@ class _CaptureScreenState extends State<CaptureScreen>
                     ),
                   ),
                   IconButton(
-                    tooltip: _flash ? 'Turn flash off' : 'Turn flash on',
-                    onPressed: _toggleFlash,
+                    tooltip:
+                        _cameraSession.torchAvailability ==
+                            TorchAvailability.unavailable
+                        ? 'Flash torch unavailable'
+                        : _cameraSession.torchEnabled
+                        ? 'Turn flash off'
+                        : 'Turn flash on',
+                    onPressed: _loading || _closing || _torchBusy
+                        ? null
+                        : () => _toggleFlash(),
                     icon: Icon(
-                      _flash ? Icons.flash_on_rounded : Icons.flash_off_rounded,
-                      color: Colors.white,
+                      _cameraSession.torchEnabled
+                          ? Icons.flash_on_rounded
+                          : Icons.flash_off_rounded,
+                      color:
+                          _cameraSession.torchAvailability ==
+                              TorchAvailability.unavailable
+                          ? Colors.white38
+                          : Colors.white,
                     ),
                   ),
                   IconButton(
                     tooltip: 'Switch camera',
-                    onPressed: _switchCamera,
+                    onPressed: _loading || _running || _closing
+                        ? null
+                        : () => _switchCamera(),
                     icon: const Icon(
                       Icons.flip_camera_android_rounded,
                       color: Colors.white,
@@ -369,41 +489,62 @@ class _CaptureScreenState extends State<CaptureScreen>
                   child: Stack(
                     fit: StackFit.expand,
                     children: [
-                      if (controller != null && controller.value.isInitialized)
+                      if (previewReady)
                         ColorFiltered(
                           colorFilter: _filterMatrix(
                             filter,
                             state.filterIntensity,
                           ),
-                          child: CameraPreview(
-                            key: _previewKey,
-                            controller,
-                            child: GestureDetector(
-                              behavior: HitTestBehavior.opaque,
-                              onTapDown: (details) {
-                                final box =
-                                    _previewKey.currentContext
-                                            ?.findRenderObject()
-                                        as RenderBox?;
-                                if (box != null) {
-                                  final point = details.localPosition;
-                                  controller
-                                      .setFocusPoint(
-                                        Offset(
-                                          (point.dx / box.size.width).clamp(
-                                            0.0,
-                                            1.0,
-                                          ),
-                                          (point.dy / box.size.height).clamp(
-                                            0.0,
-                                            1.0,
-                                          ),
-                                        ),
-                                      )
-                                      .catchError((_) {});
-                                }
-                              },
-                            ),
+                          child: LayoutBuilder(
+                            builder: (context, constraints) {
+                              final previewSize = controller.value.previewSize;
+                              if (previewSize == null ||
+                                  constraints.maxWidth <= 0 ||
+                                  constraints.maxHeight <= 0) {
+                                return CameraPreview(
+                                  key: _previewKey,
+                                  controller,
+                                );
+                              }
+                              final portrait =
+                                  MediaQuery.orientationOf(context) ==
+                                  Orientation.portrait;
+                              final sourceAspect = portrait
+                                  ? previewSize.height / previewSize.width
+                                  : previewSize.width / previewSize.height;
+                              final viewportAspect =
+                                  constraints.maxWidth / constraints.maxHeight;
+                              final previewWidth = viewportAspect > sourceAspect
+                                  ? constraints.maxWidth
+                                  : constraints.maxHeight * sourceAspect;
+                              final previewHeight = previewWidth / sourceAspect;
+                              return ClipRect(
+                                child: FittedBox(
+                                  fit: BoxFit.cover,
+                                  child: SizedBox(
+                                    width: previewWidth,
+                                    height: previewHeight,
+                                    child: CameraPreview(
+                                      key: _previewKey,
+                                      controller,
+                                      child: GestureDetector(
+                                        behavior: HitTestBehavior.opaque,
+                                        onTapDown:
+                                            controller.value.focusPointSupported
+                                            ? (details) => _focusAt(
+                                                details.localPosition,
+                                                Size(
+                                                  previewWidth,
+                                                  previewHeight,
+                                                ),
+                                              )
+                                            : null,
+                                      ),
+                                    ),
+                                  ),
+                                ),
+                              );
+                            },
                           ),
                         )
                       else
@@ -438,8 +579,33 @@ class _CaptureScreenState extends State<CaptureScreen>
                                       if (_cameraError != null &&
                                           cameraIsSupported)
                                         TextButton(
-                                          onPressed: _initializeCamera,
+                                          onPressed: _loading
+                                              ? null
+                                              : () => _initializeCamera(),
                                           child: const Text('Try again'),
+                                        ),
+                                      if (_permissionPermanentlyDenied)
+                                        TextButton(
+                                          onPressed: _loading
+                                              ? null
+                                              : () async {
+                                                  try {
+                                                    await openCameraSettings();
+                                                  } catch (error) {
+                                                    if (context.mounted) {
+                                                      ScaffoldMessenger.of(
+                                                        context,
+                                                      ).showSnackBar(
+                                                        SnackBar(
+                                                          content: Text(
+                                                            'Could not open Settings: $error',
+                                                          ),
+                                                        ),
+                                                      );
+                                                    }
+                                                  }
+                                                },
+                                          child: const Text('Open Settings'),
                                         ),
                                       if (_cameraError != null &&
                                           !cameraIsSupported)
@@ -453,8 +619,7 @@ class _CaptureScreenState extends State<CaptureScreen>
                                   ),
                           ),
                         ),
-                      if (controller != null &&
-                          controller.value.isInitialized) ...[
+                      if (previewReady) ...[
                         Positioned.fill(
                           child: IgnorePointer(
                             child: Padding(
@@ -488,64 +653,71 @@ class _CaptureScreenState extends State<CaptureScreen>
                                 ),
                               ),
                               const Spacer(),
-                              Text(
-                                'TAP TO FOCUS',
-                                style: TextStyle(
-                                  color: Colors.white.withValues(alpha: .8),
-                                  fontSize: 9,
-                                  letterSpacing: 1.2,
-                                  fontWeight: FontWeight.w700,
-                                ),
-                              ),
-                              if (_maxZoom > 1.05)
-                                Positioned(
-                                  left: 24,
-                                  right: 24,
-                                  bottom: 24,
-                                  child: Container(
-                                    padding: const EdgeInsets.symmetric(
-                                      horizontal: 12,
-                                    ),
-                                    decoration: BoxDecoration(
-                                      color: Colors.black.withValues(
-                                        alpha: .38,
-                                      ),
-                                      borderRadius: BorderRadius.circular(24),
-                                    ),
-                                    child: Row(
-                                      children: [
-                                        const Icon(
-                                          Icons.zoom_out_rounded,
-                                          color: Colors.white,
-                                          size: 17,
-                                        ),
-                                        Expanded(
-                                          child: Slider(
-                                            value: _zoom.clamp(1.0, _maxZoom),
-                                            min: 1,
-                                            max: _maxZoom,
-                                            onChanged: (value) async {
-                                              setState(() => _zoom = value);
-                                              try {
-                                                await controller.setZoomLevel(
-                                                  value,
-                                                );
-                                              } catch (_) {}
-                                            },
-                                          ),
-                                        ),
-                                        const Icon(
-                                          Icons.zoom_in_rounded,
-                                          color: Colors.white,
-                                          size: 17,
-                                        ),
-                                      ],
-                                    ),
+                              if (controller.value.focusPointSupported)
+                                Text(
+                                  'TAP TO FOCUS',
+                                  style: TextStyle(
+                                    color: Colors.white.withValues(alpha: .8),
+                                    fontSize: 9,
+                                    letterSpacing: 1.2,
+                                    fontWeight: FontWeight.w700,
                                   ),
                                 ),
                             ],
                           ),
                         ),
+                        if (_maxZoom > 1.05)
+                          Positioned(
+                            left: 24,
+                            right: 24,
+                            bottom: 24,
+                            child: Container(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 12,
+                              ),
+                              decoration: BoxDecoration(
+                                color: Colors.black.withValues(alpha: .38),
+                                borderRadius: BorderRadius.circular(24),
+                              ),
+                              child: Row(
+                                children: [
+                                  const Icon(
+                                    Icons.zoom_out_rounded,
+                                    color: Colors.white,
+                                    size: 17,
+                                  ),
+                                  Expanded(
+                                    child: Slider(
+                                      value: _zoom.clamp(1.0, _maxZoom),
+                                      min: 1,
+                                      max: _maxZoom,
+                                      onChanged: (value) {
+                                        setState(() => _zoom = value);
+                                        _cameraSession
+                                            .setZoomLevel(value)
+                                            .catchError((error) {
+                                              if (mounted) {
+                                                messenger.showSnackBar(
+                                                  SnackBar(
+                                                    content: Text(
+                                                      'Could not adjust zoom: $error',
+                                                    ),
+                                                  ),
+                                                );
+                                              }
+                                            });
+                                      },
+                                    ),
+                                  ),
+                                  const Icon(
+                                    Icons.zoom_in_rounded,
+                                    color: Colors.white,
+                                    size: 17,
+                                  ),
+                                ],
+                              ),
+                            ),
+                          ),
                       ],
                       if (_countdown != null)
                         Center(
@@ -565,7 +737,7 @@ class _CaptureScreenState extends State<CaptureScreen>
                             ),
                           ),
                         ),
-                      if (_flashFrame || _screenFlash)
+                      if (_flashFrame)
                         Positioned.fill(
                           child: Container(
                             color: Colors.white.withValues(alpha: .9),
@@ -587,7 +759,7 @@ class _CaptureScreenState extends State<CaptureScreen>
                                 _state.beginSession();
                                 setState(() => _reviewing = false);
                               },
-                              onContinue: () => context.go('/edit'),
+                              onContinue: () => _continueToEdit(),
                             ),
                           ),
                         ),
@@ -615,7 +787,9 @@ class _CaptureScreenState extends State<CaptureScreen>
                       ),
                     ),
                     GestureDetector(
-                      onTap: _running ? null : _runSequence,
+                      onTap: _running || _loading || _closing
+                          ? null
+                          : () => _runSequence(),
                       child: Container(
                         width: 68,
                         height: 68,
